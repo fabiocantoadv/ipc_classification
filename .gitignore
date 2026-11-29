@@ -12,3 +12,14 @@ __pycache__/
 .DS_Store
 # banco da IPC (gerado por revisao_llm/montar_ipc_sqlite.py)
 *.sqlite
+# dados locais da 3ª rodada e da revisão por LLM (ficam no Drive do INPI / Google Drive)
+*.tar.zst
+*.tar.gz
+*.csv.gz
+!consulta_gemma/qwen8b/poc1_rotulos.csv.gz
+*.json.gz
+*.patch
+conferencia_a1_gemma2.npz
+v3_gemma2/
+vetores_gemma2/
+revisao_llm/saida/
