@@ -10,3 +10,5 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .DS_Store
+# banco da IPC (gerado por revisao_llm/montar_ipc_sqlite.py)
+*.sqlite
