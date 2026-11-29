@@ -54,7 +54,13 @@ O cliente reproduz o `semantic_api/exame_tecnico.py` (Exame técnico, Assistente
 ## Como rodar
 
 ```bash
-# 0. candidatos do preditor (Qwen 8B, média TA+C, v1+v2) no teste da Amostra 1
+# 0. candidatos do classificador de PRODUÇÃO do pi-homol (Gemma 2 TAC v1+v2), no teste da Amostra 1
+#    (vetores do Drive: Embeddings/Amostra_1/EmbeddingGemma_2_a1/{TA,Claims}/*.tar.zst, extraídos com tar --zstd -xf)
+python revisao_llm/candidatos.py --ta TA --c Claims \
+  --pi-homol ~/Downloads/patenteia_search_ref/semantic_api/ipc_models \
+  --particao test --saida revisao_llm/saida/candidatos_gemma2_pihomol_test.jsonl
+
+# 0b. alternativa: candidatos do Qwen 8B (média TA+C, v1+v2)
 python revisao_llm/candidatos.py \
   --ta Embeddings/Amostra_1/Qwen_8B_a1/8B_TA --c Embeddings/Amostra_1/Qwen_8B_a1/8B_C \
   --modelo consulta_gemma/qwen8b/modelos/modelo_qwen8b_media_v1v2.npz \
