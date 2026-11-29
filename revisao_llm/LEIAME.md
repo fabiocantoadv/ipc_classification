@@ -36,8 +36,20 @@ Teste: depois do preditor (classificador hierárquico), uma LLM com acesso à IP
    maiores, os níveis mais altos + os subgrupos achados por busca textual, com os ancestrais). A LLM indica até 5
    símbolos; só valem códigos que aparecem nas árvores mostradas.
 
-Saída estruturada via `response_format` (`json_schema`), com leitura tolerante do JSON (`--sem-schema` desliga).
-Raciocínio do Qwen3 desligado por padrão (`--pensar` liga).
+### Chamada ao LLM — mesmo padrão do `patenteia_search` (pi-homol)
+
+O cliente reproduz o `semantic_api/exame_tecnico.py` (Exame técnico, Assistente de busca e RAG):
+- `POST {QUERY_BUILDER_LLM_BASE_URL}/v1/chat/completions`, modelo `ibict-llm`, chave opcional (`EXAME_LLM_API_KEY`);
+  lê as mesmas variáveis do `semantic_api/.env` (`EXAME_LLM_*`, `QUERY_BUILDER_LLM_*`, `LLM_*`);
+- **sem proxies do ambiente** (o cluster do Ibict está na rede institucional; `session.trust_env = False`);
+- `temperature` 0,2, `chat_template_kwargs.enable_thinking = False` (o Qwen responde direto), timeout de 300 s;
+- `response_format: json_object`; em **HTTP 400**, nova tentativa sem `response_format` e depois com o
+  **contexto reduzido** (o gateway recusa payloads perto do limite);
+- leitura do JSON como o `_parse_llm_json_response` (tira cercas e `<think>`, decodifica o 1º objeto);
+- prompt limitado a **20 mil caracteres** (`EXAME_INPUT_MAX_CHARS`) e reivindicações a 6 mil (`EXAME_DOC_MAX_CHARS`):
+  na etapa 2, o espaço que sobra é dividido entre as árvores, que são encurtadas até caber.
+
+`--pensar` liga o raciocínio; `--formato-json json_schema` pede saída com esquema (vLLM/SGLang).
 
 ## Como rodar
 
@@ -59,8 +71,8 @@ python revisao_llm/revisar.py --candidatos revisao_llm/saida/candidatos_qwen8b_t
 python revisao_llm/avaliar.py --revisao revisao_llm/saida/revisao_ibict.jsonl
 ```
 
-Servidor: por padrão o LLM do Ibict usado pelo `patenteia_search` (`ibict-llm`, `http://172.16.115.61:8001/v1`);
-outro servidor por `LLM_URL`, `LLM_MODELO` e `LLM_API_KEY` (opcional).
+Servidor: por padrão `QUERY_BUILDER_LLM_BASE_URL` do ambiente ou `http://172.16.115.61:8001` (LLM do Ibict, VPN);
+outro com `--url` e `--modelo`. Para reaproveitar o `.env` do pi-homol: `set -a; source semantic_api/.env; set +a`.
 
 Métricas: subclasse@1/3 e grupo@1/3/5 antes e depois da LLM (o teto da etapa 1 é o grupo@10 do preditor);
 símbolo@1/3 exato e "na linha" (ancestral ou descendente de uma IPC verdadeira no mesmo grupo).

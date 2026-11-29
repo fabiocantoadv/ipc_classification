@@ -9,9 +9,13 @@ Etapa 2: para os G primeiros grupos da etapa 1, a LLM recebe a árvore de subgru
 Cada pedido vira uma linha no JSONL de saída (respostas brutas, tokens e tempo incluídos); rodar de novo continua de
 onde parou.
 
-Teste do servidor (lista os modelos servidos e faz uma chamada mínima):
-    python revisao_llm/revisar.py --testar        # padrão: LLM do Ibict (ibict-llm, 172.16.115.61:8001, VPN)
-    # outro servidor: LLM_URL=http://.../v1  LLM_MODELO=...  LLM_API_KEY=...  (a chave é opcional)
+Cliente no padrão do patenteia_search (pi-homol): mesmas variáveis do semantic_api/.env
+(QUERY_BUILDER_LLM_BASE_URL, QUERY_BUILDER_LLM_MODEL, EXAME_LLM_*), modelo ibict-llm, sem proxies, temperatura 0,2,
+raciocínio desligado, response_format json_object com novas tentativas em HTTP 400, prompt de até 20 mil caracteres.
+
+Teste do servidor (com a VPN):
+    python revisao_llm/revisar.py --testar
+    # outro servidor: --url http://HOST:PORTA  --modelo NOME  (ou as variáveis acima; chave em EXAME_LLM_API_KEY)
 
 Revisão de 100 pedidos do teste:
     python revisao_llm/revisar.py --candidatos revisao_llm/saida/candidatos_qwen8b_test.jsonl \
@@ -32,12 +36,20 @@ from revisao_llm.ipc_db import IPC  # noqa: E402
 
 
 class LLM:
-    def __init__(self, url: str, modelo: str | None, chave: str | None, pensar: bool, temperatura: float,
-                 max_tokens: int, schema: bool, timeout: int = 600):
-        self.url, self.chave = url.rstrip("/"), chave
-        self.modelo = modelo or self.modelos()[0]
-        self.pensar, self.temperatura, self.max_tokens, self.schema, self.timeout = \
-            pensar, temperatura, max_tokens, schema, timeout
+    """Cliente no mesmo padrão do patenteia_search (semantic_api/exame_tecnico.py, LLM do Ibict):
+    POST {base}/v1/chat/completions, sem proxies do ambiente, temperatura 0,2, raciocínio desligado
+    (chat_template_kwargs.enable_thinking=False), response_format json_object; em HTTP 400 repete sem
+    response_format e, se houver, com o contexto reduzido (o gateway do cluster recusa payloads perto do limite)."""
+
+    def __init__(self, url: str, modelo: str, chave: str | None, pensar: bool, temperatura: float,
+                 max_tokens: int, formato_json: str, timeout: float):
+        url = url.strip().rstrip("/")
+        self.url = url if url.endswith("/v1") else url + "/v1"
+        self.modelo, self.chave, self.pensar = modelo, chave, pensar
+        self.temperatura, self.max_tokens, self.formato_json, self.timeout = \
+            temperatura, max_tokens, formato_json, timeout
+        # o cluster do Ibict está na rede institucional: ignora proxies do ambiente (session.trust_env = False)
+        self._abrir = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
     def _req(self, caminho: str, corpo: dict | None = None) -> dict:
         cab = {"Content-Type": "application/json"}
@@ -45,50 +57,79 @@ class LLM:
             cab["Authorization"] = f"Bearer {self.chave}"
         dados = json.dumps(corpo).encode() if corpo is not None else None
         req = urllib.request.Request(self.url + caminho, data=dados, headers=cab, method="POST" if dados else "GET")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read())
+        with self._abrir(req, timeout=self.timeout) as r:
+            d = json.loads(r.read())
+        return d[0] if isinstance(d, list) and d else d
 
     def modelos(self) -> list[str]:
         return [m["id"] for m in self._req("/models")["data"]]
 
-    def chat(self, sistema: str, usuario: str, schema: dict | None = None, tentativas: int = 3) -> dict:
-        corpo = {
-            "model": self.modelo, "temperature": self.temperatura, "top_p": 0.95 if self.pensar else 0.8,
-            "max_tokens": self.max_tokens,
-            "messages": [{"role": "system", "content": sistema}, {"role": "user", "content": usuario}],
-            # Qwen3: liga/desliga o raciocínio pelo template (vLLM e SGLang aceitam chat_template_kwargs)
-            "chat_template_kwargs": {"enable_thinking": self.pensar},
-        }
-        if schema is not None and self.schema:
+    def _corpo(self, mensagens: list[dict], formato: str | None, schema: dict | None) -> dict:
+        corpo = {"model": self.modelo, "messages": mensagens, "temperature": self.temperatura,
+                 "max_tokens": self.max_tokens, "stream": False,
+                 "chat_template_kwargs": {"enable_thinking": self.pensar}}
+        if formato == "json_object":
+            corpo["response_format"] = {"type": "json_object"}
+        elif formato == "json_schema" and schema is not None:
             corpo["response_format"] = {"type": "json_schema",
                                         "json_schema": {"name": "resposta", "schema": schema, "strict": True}}
-        erro = None
-        for t in range(tentativas):
-            try:
-                t0 = time.time()
-                r = self._req("/chat/completions", corpo)
-                msg = r["choices"][0]["message"]
-                return {"conteudo": msg.get("content") or "",
-                        "raciocinio": msg.get("reasoning_content") or msg.get("reasoning") or "",
-                        "uso": r.get("usage", {}), "segundos": round(time.time() - t0, 2),
-                        "fim": r["choices"][0].get("finish_reason")}
-            except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as e:
-                erro = e
-                if isinstance(e, urllib.error.HTTPError):
-                    erro = f"HTTP {e.code}: {e.read()[:500]!r}"
-                time.sleep(2 * (t + 1))
-        raise RuntimeError(f"falha na chamada à LLM: {erro}")
+        return corpo
+
+    def chat(self, sistema: str, usuario: str, schema: dict | None = None, usuario_reduzido: str | None = None,
+             tentativas_rede: int = 3) -> dict:
+        """Tentativas como no pi-homol: (mensagens, formato JSON) -> (mensagens, sem formato) -> (reduzidas, sem)."""
+        msgs = lambda u: [{"role": "system", "content": sistema}, {"role": "user", "content": u}]  # noqa: E731
+        fmt = None if self.formato_json == "nenhum" else self.formato_json
+        planos = [(usuario, fmt)] + ([(usuario, None)] if fmt else [])
+        if usuario_reduzido is not None:
+            planos.append((usuario_reduzido, None))
+        ultimo = None
+        for i, (u, f) in enumerate(planos):
+            for t in range(tentativas_rede):
+                try:
+                    t0 = time.time()
+                    r = self._req("/chat/completions", self._corpo(msgs(u), f, schema))
+                    msg = r["choices"][0]["message"]
+                    conteudo = re.sub(r"^\s*<think>.*?</think>\s*", "", msg.get("content") or "", flags=re.S)
+                    return {"conteudo": conteudo,
+                            "raciocinio": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                            "uso": r.get("usage", {}), "segundos": round(time.time() - t0, 2),
+                            "fim": r["choices"][0].get("finish_reason"), "tentativa": i,
+                            "formato": f, "reduzido": u is usuario_reduzido and usuario_reduzido is not None,
+                            "chars_entrada": len(sistema) + len(u)}
+                except urllib.error.HTTPError as e:
+                    ultimo = f"HTTP {e.code}: {e.read()[:300]!r}"
+                    if e.code == 400:
+                        break                      # próximo plano (sem response_format / contexto reduzido)
+                    if e.code in (401, 403):
+                        raise RuntimeError(f"o LLM recusou o acesso ({ultimo})") from e
+                    time.sleep(2 * (t + 1))
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                    ultimo = f"conexão: {e} (verifique a VPN institucional)"
+                    time.sleep(2 * (t + 1))
+                except (KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
+                    ultimo = f"resposta em formato inesperado: {e}"
+                    break
+        raise RuntimeError(f"falha na chamada ao LLM: {ultimo}")
 
 
 def extrair_json(texto: str) -> dict | None:
-    """JSON da resposta: aceita blocos ```json, texto antes/depois e o <think> que sobrar no conteúdo."""
-    texto = re.sub(r"<think>.*?</think>", "", texto, flags=re.S)
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", texto, re.S)
-    cand = m.group(1) if m else texto[texto.find("{"): texto.rfind("}") + 1]
+    """Como _parse_llm_json_response do patenteia_search: tira cercas ```json, tenta o texto inteiro e, se falhar,
+    decodifica o primeiro objeto JSON encontrado."""
+    t = re.sub(r"<think>.*?</think>", "", texto or "", flags=re.S).strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I).strip()
     try:
-        return json.loads(cand)
+        d = json.loads(t)
     except json.JSONDecodeError:
-        return None
+        i = t.find("{")
+        if i < 0:
+            return None
+        try:
+            d, _ = json.JSONDecoder().raw_decode(t[i:])
+        except json.JSONDecodeError:
+            return None
+    return d if isinstance(d, dict) else None
 
 # ----------------------------------------------------------------------------------------------- prompts
 
@@ -198,6 +239,15 @@ def arvore_limitada(ipc: IPC, grupo: str, pedido: dict, max_linhas: int) -> tupl
     return txt + f"\n(árvore parcial: {len(visiveis) - 1} de {len(subs)} subgrupos)", visiveis
 
 
+def arvore_no_orcamento(ipc: IPC, grupo: str, pedido: dict, max_linhas: int, max_chars: int) -> tuple[str, set[str]]:
+    """arvore_limitada reduzindo o número de linhas até o texto caber em `max_chars`."""
+    while True:
+        txt, vis = arvore_limitada(ipc, grupo, pedido, max_linhas)
+        if len(txt) <= max_chars or max_linhas <= 15:
+            return txt, vis
+        max_linhas = max(15, int(max_linhas * min(0.8, max_chars / len(txt))))
+
+
 def ordenar_validos(resp: list | None, validos: list[str], completar: bool) -> list[str]:
     """Códigos devolvidos pela LLM que estão entre os válidos, sem repetição; se `completar`, acrescenta os que
     faltaram na ordem original (para que Hit@k continue definido)."""
@@ -218,29 +268,46 @@ def revisar_pedido(llm: LLM, ipc: IPC, cand: dict, pedido: dict, a: argparse.Nam
     norm = IPC.normalizar
     subs = [norm(s["codigo"]) for s in cand["subclasses"]][:a.k_subclasses]
     grps = [norm(g["codigo"]) for g in cand["grupos"]][:a.k_grupos]
-    txt = texto_pedido(pedido, a.max_reivindicacoes)
+    txt, txt_red = texto_pedido(pedido, a.max_reivindicacoes), texto_pedido(pedido, a.max_reivindicacoes // 3)
 
-    r1 = llm.chat(SISTEMA, ETAPA1.format(pedido=txt, subclasses=bloco_subclasses(ipc, subs),
-                                         grupos=bloco_grupos(ipc, grps)),
-                  schema_lista(["subclasses", "grupos"]))
+    # etapa 1 — subclasses e grupos
+    p1 = ETAPA1.format(pedido=txt, subclasses=bloco_subclasses(ipc, subs), grupos=bloco_grupos(ipc, grps))
+    if len(SISTEMA) + len(p1) > a.max_chars_entrada:          # corta reivindicações até caber
+        sobra = a.max_reivindicacoes - (len(SISTEMA) + len(p1) - a.max_chars_entrada)
+        p1 = ETAPA1.format(pedido=texto_pedido(pedido, max(1000, sobra)), subclasses=bloco_subclasses(ipc, subs),
+                           grupos=bloco_grupos(ipc, grps))
+    p1_red = ETAPA1.format(pedido=txt_red, subclasses="\n".join(f"{c} — {ipc.titulo(c) or '(não existe na 2026.01)'}"
+                                                                for c in subs), grupos=bloco_grupos(ipc, grps))
+    r1 = llm.chat(SISTEMA, p1, schema_lista(["subclasses", "grupos"]), usuario_reduzido=p1_red)
     j1 = extrair_json(r1["conteudo"]) or {}
     subs_llm = ordenar_validos(j1.get("subclasses"), subs, completar=True)
     grps_llm = ordenar_validos(j1.get("grupos"), grps, completar=True)
 
+    # etapa 2 — subgrupos dos G primeiros grupos, dividindo entre as árvores o espaço que sobra no contexto
     escolhidos = [g for g in grps_llm if ipc.existe(g)][:a.g_etapa2]
-    arvores, visiveis = [], set()
-    for g in escolhidos:
-        t, v = arvore_limitada(ipc, g, pedido, a.max_linhas_arvore)
-        arvores.append(t); visiveis |= v
-    r2 = llm.chat(SISTEMA, ETAPA2.format(pedido=txt, arvores="\n\n".join(arvores), k=a.k_subgrupos),
-                  schema_lista(["simbolos"]))
+
+    def montar(texto: str, orcamento: int) -> tuple[str, set[str]]:
+        fixo = len(SISTEMA) + len(ETAPA2.format(pedido=texto, arvores="", k=a.k_subgrupos))
+        por_grupo = max(1500, (orcamento - fixo) // max(1, len(escolhidos)))
+        arvs, vis = [], set()
+        for g in escolhidos:
+            t, v = arvore_no_orcamento(ipc, g, pedido, a.max_linhas_arvore, por_grupo)
+            arvs.append(t); vis |= v
+        return ETAPA2.format(pedido=texto, arvores="\n\n".join(arvs), k=a.k_subgrupos), vis
+
+    p2, visiveis = montar(txt, a.max_chars_entrada)
+    p2_red, vis_red = montar(txt_red, a.max_chars_entrada // 2)
+    r2 = llm.chat(SISTEMA, p2, schema_lista(["simbolos"]), usuario_reduzido=p2_red)
+    if r2.get("reduzido"):
+        visiveis = vis_red
     j2 = extrair_json(r2["conteudo"]) or {}
     simbolos = ordenar_validos(j2.get("simbolos"), sorted(visiveis), completar=False)[:a.k_subgrupos]
 
     return {
         "numero_pedido": cand["numero_pedido"], "modelo": llm.modelo, "pensar": llm.pensar,
         "candidatos": {"subclasses": subs, "grupos": grps},
-        "llm": {"subclasses": subs_llm, "grupos": grps_llm, "simbolos": simbolos, "grupos_etapa2": escolhidos},
+        "llm": {"subclasses": subs_llm, "grupos": grps_llm, "simbolos": simbolos, "grupos_etapa2": escolhidos,
+                "subgrupos_mostrados": len(visiveis) - len(escolhidos)},
         "json_ok": {"etapa1": bool(j1), "etapa2": bool(j2)},
         "justificativa": {"etapa1": j1.get("justificativa"), "etapa2": j2.get("justificativa")},
         "bruto": {"etapa1": r1, "etapa2": r2},
@@ -248,7 +315,11 @@ def revisar_pedido(llm: LLM, ipc: IPC, cand: dict, pedido: dict, a: argparse.Nam
 
 
 def testar(llm: LLM) -> None:
-    print("modelos servidos:", llm.modelos())
+    print("servidor:", llm.url)
+    try:
+        print("modelos servidos:", llm.modelos())
+    except Exception as e:  # noqa: BLE001 — o gateway pode não expor /models
+        print("(sem /v1/models:", e, ")")
     print("usando:", llm.modelo)
     r = llm.chat("Responda somente com JSON.", 'Devolva {"ok": true, "modelo": "<seu nome>"}.',
                  {"type": "object", "properties": {"ok": {"type": "boolean"}, "modelo": {"type": "string"}},
@@ -258,13 +329,20 @@ def testar(llm: LLM) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    # padrão: o LLM do Ibict usado pelo patenteia_search (pi-homol), acessível pela VPN
-    ap.add_argument("--url", default=os.environ.get("LLM_URL", "http://172.16.115.61:8001/v1"))
-    ap.add_argument("--modelo", default=os.environ.get("LLM_MODELO", "ibict-llm"))
-    ap.add_argument("--pensar", action="store_true", help="liga o modo de raciocínio do Qwen3 (mais lento)")
-    ap.add_argument("--temperatura", type=float, default=None, help="padrão: 0,6 com --pensar, 0,7 sem")
-    ap.add_argument("--max-tokens", type=int, default=None, help="padrão: 16.384 com --pensar, 2.048 sem")
-    ap.add_argument("--sem-schema", action="store_true", help="não pede saída estruturada (json_schema)")
+    # padrão: as mesmas variáveis do patenteia_search (semantic_api/.env); base do cluster, com ou sem /v1
+    ap.add_argument("--url", default=os.environ.get("EXAME_LLM_BASE_URL") or os.environ.get("QUERY_BUILDER_LLM_BASE_URL")
+                    or os.environ.get("LLM_BASE_URL") or "http://172.16.115.61:8001")
+    ap.add_argument("--modelo", default=os.environ.get("EXAME_LLM_MODEL") or os.environ.get("QUERY_BUILDER_LLM_MODEL")
+                    or os.environ.get("LLM_MODEL") or "ibict-llm")
+    ap.add_argument("--pensar", action="store_true", help="liga o raciocínio do Qwen (o pi-homol usa desligado)")
+    ap.add_argument("--temperatura", type=float, default=0.2, help="0,2 como no Exame técnico")
+    ap.add_argument("--max-tokens", type=int, default=None, help="padrão: 2.000 (8.000 com --pensar)")
+    ap.add_argument("--formato-json", default="json_object", choices=["json_object", "json_schema", "nenhum"],
+                    help="response_format; json_object como no pi-homol")
+    ap.add_argument("--timeout", type=float, default=float(os.environ.get("EXAME_LLM_TIMEOUT")
+                                                          or os.environ.get("QUERY_BUILDER_LLM_TIMEOUT") or 300))
+    ap.add_argument("--max-chars-entrada", type=int, default=int(os.environ.get("EXAME_INPUT_MAX_CHARS") or 20000),
+                    help="limite de caracteres do prompt (o contexto do LLM do Ibict é pequeno)")
     ap.add_argument("--testar", action="store_true", help="só testa a conexão e o modelo")
     ap.add_argument("--candidatos", type=Path)
     ap.add_argument("--textos", type=Path, help="CSV da Amostra 1 (numero_pedido, titulo, resumo, reivindicacoes)")
@@ -277,14 +355,14 @@ def main() -> None:
     ap.add_argument("--g-etapa2", type=int, default=3, help="grupos da etapa 1 cujas árvores vão para a etapa 2")
     ap.add_argument("--k-subgrupos", type=int, default=5)
     ap.add_argument("--max-linhas-arvore", type=int, default=150)
-    ap.add_argument("--max-reivindicacoes", type=int, default=8000, help="caracteres das reivindicações no prompt")
+    ap.add_argument("--max-reivindicacoes", type=int, default=int(os.environ.get("EXAME_DOC_MAX_CHARS") or 6000),
+                    help="caracteres das reivindicações no prompt")
     ap.add_argument("--paralelo", type=int, default=4)
     ap.add_argument("--saida", type=Path)
     a = ap.parse_args()
 
-    llm = LLM(a.url, a.modelo, os.environ.get("LLM_API_KEY"), a.pensar,
-              a.temperatura if a.temperatura is not None else (0.6 if a.pensar else 0.7),
-              a.max_tokens or (16384 if a.pensar else 2048), not a.sem_schema)
+    llm = LLM(a.url, a.modelo, os.environ.get("EXAME_LLM_API_KEY") or os.environ.get("LLM_API_KEY"), a.pensar,
+              a.temperatura, a.max_tokens or (8000 if a.pensar else 2000), a.formato_json, a.timeout)
     if a.testar:
         testar(llm); return
     assert a.candidatos and a.textos and a.saida, "--candidatos, --textos e --saida são obrigatórios"
