@@ -152,14 +152,12 @@ ETAPA1 = """## Pedido de patente
 {grupos}
 
 ## Tarefa
-Reordene TODAS as subclasses candidatas e TODOS os grupos principais candidatos, da mais adequada para a menos \
-adequada a este pedido. Use apenas os códigos listados acima, exatamente como escritos. Para cada código, dê a \
-confiança (0 a 1) de que ele é uma classificação correta do pedido. Explique a escolha principal em até duas frases.
+Reordene TODAS as subclasses candidatas e TODOS os grupos principais candidatos, do mais adequado para o menos \
+adequado a este pedido. Use apenas os códigos listados acima. Escreva SOMENTE o código (por exemplo "A61K" ou \
+"A61K 31/00"), sem o título. Explique a escolha principal em até duas frases.
 
 Formato:
-{{"subclasses": [{{"codigo": "...", "confianca": 0.0}}, ...],
- "grupos": [{{"codigo": "...", "confianca": 0.0}}, ...],
- "justificativa": "..."}}"""
+{{"subclasses": ["...", "..."], "grupos": ["...", "..."], "justificativa": "..."}}"""
 
 ETAPA2 = """## Pedido de patente
 {pedido}
@@ -170,15 +168,17 @@ ETAPA2 = """## Pedido de patente
 ## Tarefa
 Indique até {k} símbolos (subgrupos, ou o próprio grupo principal se nenhum subgrupo couber), do mais adequado para \
 o menos adequado, que melhor classificam este pedido. Use apenas códigos que aparecem nas árvores acima, exatamente \
-como escritos. Para cada um, dê a confiança (0 a 1). Explique a escolha principal em até duas frases.
+como escritos, SOMENTE o código, sem o título. Para cada um, dê a confiança (0 a 1). Explique a escolha principal \
+em até duas frases.
 
 Formato:
 {{"simbolos": [{{"codigo": "...", "confianca": 0.0}}, ...], "justificativa": "..."}}"""
 
 
-def schema_lista(chaves: list[str]) -> dict:
-    item = {"type": "object", "properties": {"codigo": {"type": "string"}, "confianca": {"type": "number"}},
-            "required": ["codigo", "confianca"], "additionalProperties": False}
+def schema_lista(chaves: list[str], com_confianca: bool = True) -> dict:
+    item = ({"type": "object", "properties": {"codigo": {"type": "string"}, "confianca": {"type": "number"}},
+             "required": ["codigo", "confianca"], "additionalProperties": False}
+            if com_confianca else {"type": "string"})
     props = {k: {"type": "array", "items": item} for k in chaves}
     props["justificativa"] = {"type": "string"}
     return {"type": "object", "properties": props, "required": chaves + ["justificativa"],
@@ -248,18 +248,28 @@ def arvore_no_orcamento(ipc: IPC, grupo: str, pedido: dict, max_linhas: int, max
         max_linhas = max(15, int(max_linhas * min(0.8, max_chars / len(txt))))
 
 
-def ordenar_validos(resp: list | None, validos: list[str], completar: bool) -> list[str]:
-    """Códigos devolvidos pela LLM que estão entre os válidos, sem repetição; se `completar`, acrescenta os que
-    faltaram na ordem original (para que Hit@k continue definido)."""
-    norm = IPC.normalizar
+_COD = re.compile(r"[A-H]\d{2}[A-Z](?:\s*\d{1,4}\s*/\s*\d{2,6})?")
+
+
+def ordenar_validos(resp: list | None, validos: list[str], completar: bool, bruto: str | None = None) -> list[str]:
+    """Códigos devolvidos pelo LLM que estão entre os válidos, sem repetição. Aceita itens como "A61K 31/00",
+    {"codigo": "A61K31/00"} ou "A61K — título..." (o LLM às vezes copia o título). Se `resp` for None (JSON
+    inválido ou cortado por max_tokens), usa os códigos válidos na ordem em que aparecem em `bruto`.
+    Se `completar`, acrescenta os que faltaram na ordem original (para que Hit@k continue definido)."""
     vset, vistos = set(validos), []
-    for it in resp or []:
-        c = norm(str(it.get("codigo", ""))) if isinstance(it, dict) else norm(str(it))
+    if resp is None:
+        fontes = _COD.findall(bruto or "")
+    else:
+        fontes = [(it.get("codigo", "") if isinstance(it, dict) else it) for it in resp]
+    for f in fontes:
+        m = _COD.search(str(f))
+        c = IPC.normalizar(m.group(0)) if m else None
         if c in vset and c not in vistos:
             vistos.append(c)
     if completar:
         vistos += [c for c in validos if c not in vistos]
     return vistos
+
 
 # ----------------------------------------------------------------------------------------------- pipeline
 
@@ -278,10 +288,16 @@ def revisar_pedido(llm: LLM, ipc: IPC, cand: dict, pedido: dict, a: argparse.Nam
                            grupos=bloco_grupos(ipc, grps))
     p1_red = ETAPA1.format(pedido=txt_red, subclasses="\n".join(f"{c} — {ipc.titulo(c) or '(não existe na 2026.01)'}"
                                                                 for c in subs), grupos=bloco_grupos(ipc, grps))
-    r1 = llm.chat(SISTEMA, p1, schema_lista(["subclasses", "grupos"]), usuario_reduzido=p1_red)
+    r1 = llm.chat(SISTEMA, p1, schema_lista(["subclasses", "grupos"], com_confianca=False), usuario_reduzido=p1_red)
     j1 = extrair_json(r1["conteudo"]) or {}
-    subs_llm = ordenar_validos(j1.get("subclasses"), subs, completar=True)
-    grps_llm = ordenar_validos(j1.get("grupos"), grps, completar=True)
+    if j1:
+        subs_llm = ordenar_validos(j1.get("subclasses"), subs, completar=True)
+        grps_llm = ordenar_validos(j1.get("grupos"), grps, completar=True)
+    else:                                   # resposta cortada: aproveita a ordem em que os códigos aparecem
+        c = r1["conteudo"]
+        corte = c.find('"grupos"')
+        subs_llm = ordenar_validos(None, subs, True, c[:corte] if corte >= 0 else c)
+        grps_llm = ordenar_validos(None, grps, True, c[corte:] if corte >= 0 else "")
 
     # etapa 2 — subgrupos dos G primeiros grupos, dividindo entre as árvores o espaço que sobra no contexto
     escolhidos = [g for g in grps_llm if ipc.existe(g)][:a.g_etapa2]
@@ -301,7 +317,8 @@ def revisar_pedido(llm: LLM, ipc: IPC, cand: dict, pedido: dict, a: argparse.Nam
     if r2.get("reduzido"):
         visiveis = vis_red
     j2 = extrair_json(r2["conteudo"]) or {}
-    simbolos = ordenar_validos(j2.get("simbolos"), sorted(visiveis), completar=False)[:a.k_subgrupos]
+    simbolos = ordenar_validos(j2.get("simbolos") if j2 else None, sorted(visiveis), completar=False,
+                               bruto=r2["conteudo"])[:a.k_subgrupos]
 
     return {
         "numero_pedido": cand["numero_pedido"], "modelo": llm.modelo, "pensar": llm.pensar,
@@ -336,7 +353,7 @@ def main() -> None:
                     or os.environ.get("LLM_MODEL") or "ibict-llm")
     ap.add_argument("--pensar", action="store_true", help="liga o raciocínio do Qwen (o pi-homol usa desligado)")
     ap.add_argument("--temperatura", type=float, default=0.2, help="0,2 como no Exame técnico")
-    ap.add_argument("--max-tokens", type=int, default=None, help="padrão: 2.000 (8.000 com --pensar)")
+    ap.add_argument("--max-tokens", type=int, default=None, help="padrão: 3.000 (8.000 com --pensar)")
     ap.add_argument("--formato-json", default="json_object", choices=["json_object", "json_schema", "nenhum"],
                     help="response_format; json_object como no pi-homol")
     ap.add_argument("--timeout", type=float, default=float(os.environ.get("EXAME_LLM_TIMEOUT")
@@ -362,7 +379,7 @@ def main() -> None:
     a = ap.parse_args()
 
     llm = LLM(a.url, a.modelo, os.environ.get("EXAME_LLM_API_KEY") or os.environ.get("LLM_API_KEY"), a.pensar,
-              a.temperatura, a.max_tokens or (8000 if a.pensar else 2000), a.formato_json, a.timeout)
+              a.temperatura, a.max_tokens or (8000 if a.pensar else 3000), a.formato_json, a.timeout)
     if a.testar:
         testar(llm); return
     assert a.candidatos and a.textos and a.saida, "--candidatos, --textos e --saida são obrigatórios"
