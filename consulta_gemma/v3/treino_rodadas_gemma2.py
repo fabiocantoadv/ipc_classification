@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""3ª rodada do classificador IPC de produção (EmbeddingGemma 2, TAC): treino com as Amostras 1 + 2 + 3.
+"""Rodadas do classificador IPC de produção (EmbeddingGemma 2, TAC): treino com as Amostras 1 + 2 + amostras novas.
 
 Mesma receita do modelo em produção no pi-homol (consulta_gemma/export_v2.py): logística um-contra-todos com Adam
 (lr 0,02, lotes de 1.024, 30 épocas, λ = 0, mesma semente), vetores TAC = média normalizada de TA e Claims,
 universo fixo da Amostra 1 (2.585 grupos principais, 575 subclasses), decodificação hierárquica
 (nota do grupo = log σ(grupo) + log σ(subclasse-mãe)).
 
-Treinos (um modelo de grupo e um de subclasse cada):
-  v1v2    Amostra 1 + Amostra 2   -> reprodução da 2ª rodada (conferência: teste da Amostra 1 ≈ produção)
-  v1v2v3  Amostra 1 + 2 + 3       -> 3ª rodada
-Amostra 3 = dataset_ipc_v3 (RPIs de abr–dez/2025, sem os pedidos da prova, das Amostras 1 e 2); os IPC antigos são
-levados à 2026.01 pela mesma concordância da Amostra 2 (só 1:1) e ficam só os rótulos do universo.
+Treinos (um modelo de grupo e um de subclasse cada), cumulativos:
+  v1v2        Amostra 1 + Amostra 2   -> reprodução da 2ª rodada (conferência: teste da Amostra 1 ≈ produção)
+  v1v2v3      + Amostra 3 (--extra v3:...)  -> 3ª rodada
+  v1v2v3a4    + Amostra 4 (--extra a4:...)  -> 4ª rodada
+Amostras novas: dataset_ipc_<prefixo> (Amostra 3 = RPIs de abr–dez/2025; Amostra 4 = RPIs de 2024), sem os pedidos
+da prova e das amostras anteriores; os IPC antigos são levados à 2026.01 pela mesma concordância da Amostra 2 (só 1:1)
+e ficam só os rótulos do universo. A última rodada é comparada com a produção e com a rodada anterior.
 
 Avaliação: validação e teste da Amostra 1 (árbitro de todas as rodadas), teste da Amostra 3, e comparação pareada
 (bootstrap) com o modelo em produção e com a reprodução v1v2. Exporta os .npz da 3ª rodada no formato do
@@ -19,7 +21,7 @@ semantic_api/ipc_models do pi-homol (limiar e top_n escolhidos na validação da
     python consulta_gemma/v3/treino_v1v2v3_gemma2.py \
         --ta1 vetores_gemma2/TA --c1 vetores_gemma2/Claims \
         --ta2 vetores_gemma2_a2/v2_gemma2_ta.npy --c2 vetores_gemma2_a2/v2_gemma2_claims.npy \
-        --v3 v3_gemma2 --dataset3 dataset_ipc_v3.csv \
+        --extra v3:v3_gemma2:dataset_ipc_v3.csv --extra a4:a4_gemma2:dataset_ipc_a4.csv \
         --producao ~/Downloads/patenteia_search_ref/semantic_api/ipc_models
 Só precisa de numpy.
 """
@@ -122,14 +124,14 @@ def atualizar_grupo(g, sub):
     return (next(iter(cur)) if len(cur) == 1 else None), (next(iter(subs)) if len(subs) == 1 else None)
 
 
-def amostra3(pasta, dataset, A1):
+def amostra_nova(prefixo, pasta, dataset, A1):
     pasta = Path(pasta)
-    ids = [r["numero_base"] for r in csv.DictReader(open(pasta / "v3_ids.csv", encoding="utf-8"))]
+    ids = [r["numero_base"] for r in csv.DictReader(open(pasta / f"{prefixo}_ids.csv", encoding="utf-8"))]
     abrir = gzip.open if str(dataset).endswith(".gz") else open
     csv.field_size_limit(sys.maxsize)
     linhas = list(csv.DictReader(abrir(dataset, "rt", encoding="utf-8")))
-    assert [r["numero_base"] for r in linhas] == ids, "ordem do dataset v3 diferente da dos vetores"
-    X = tac(np.load(pasta / "v3_gemma2_ta.npy"), np.load(pasta / "v3_gemma2_claims.npy"))
+    assert [r["numero_base"] for r in linhas] == ids, f"ordem do dataset {prefixo} diferente da dos vetores"
+    X = tac(np.load(pasta / f"{prefixo}_gemma2_ta.npy"), np.load(pasta / f"{prefixo}_gemma2_claims.npy"))
     YG = np.zeros((len(linhas), len(A1["G"])), bool); YS = np.zeros((len(linhas), len(A1["S"])), bool)
     for i, r in enumerate(linhas):
         for c in r["ipc"].split(";"):
@@ -224,84 +226,95 @@ def main(a):
     t0 = time.time(); saida = Path(a.saida); saida.mkdir(parents=True, exist_ok=True)
     A1 = amostra1(a.ta1, a.c1)
     r2, X2 = amostra2(a.ta2, a.c2)
-    A3 = amostra3(a.v3, a.dataset3, A1)
+    novas = []
+    for e in a.extra:
+        prefixo, pasta, dataset = e.split(":", 2)
+        A = amostra_nova(prefixo, pasta, dataset, A1)
+        A["prefixo"] = prefixo
+        A["mg"] = (A["parte"] == "train") & A["YG"].any(1); A["ms"] = (A["parte"] == "train") & A["YS"].any(1)
+        novas.append(A)
     tr1 = A1["idx"]["train"]
-    m3g = (A3["parte"] == "train") & A3["YG"].any(1); m3s = (A3["parte"] == "train") & A3["YS"].any(1)
-    print(f"treino grupo: A1 {len(tr1)} + A2 {int(r2['treino_grupo'].sum())} + A3 {int(m3g.sum())} | "
-          f"subclasse: A1 {len(tr1)} + A2 {int(r2['treino_sub'].sum())} + A3 {int(m3s.sum())}", flush=True)
+    print("treino grupo: A1 %d + A2 %d" % (len(tr1), r2["treino_grupo"].sum()) +
+          "".join(f" + {A['prefixo']} {int(A['mg'].sum())}" for A in novas), flush=True)
 
-    conjuntos = {
-        "v1v2": (np.vstack([A1["X"][tr1], X2[r2["treino_grupo"]]]), np.vstack([A1["YG"][tr1], r2["Yg2"][r2["treino_grupo"]]]),
-                 np.vstack([A1["X"][tr1], X2[r2["treino_sub"]]]), np.vstack([A1["YS"][tr1], r2["Ys2"][r2["treino_sub"]]])),
-        "v1v2v3": (np.vstack([A1["X"][tr1], X2[r2["treino_grupo"]], A3["X"][m3g]]),
-                   np.vstack([A1["YG"][tr1], r2["Yg2"][r2["treino_grupo"]], A3["YG"][m3g]]),
-                   np.vstack([A1["X"][tr1], X2[r2["treino_sub"]], A3["X"][m3s]]),
-                   np.vstack([A1["YS"][tr1], r2["Ys2"][r2["treino_sub"]], A3["YS"][m3s]])),
-    }
-    modelos = {}
-    for nome, (Xg, Yg, Xs, Ys) in conjuntos.items():
+    # conjuntos cumulativos: v1v2, v1v2+1ª nova, v1v2+1ª+2ª ...
+    base_g = ([A1["X"][tr1], X2[r2["treino_grupo"]]], [A1["YG"][tr1], r2["Yg2"][r2["treino_grupo"]]])
+    base_s = ([A1["X"][tr1], X2[r2["treino_sub"]]], [A1["YS"][tr1], r2["Ys2"][r2["treino_sub"]]])
+    conjuntos, nome = {"v1v2": (base_g, base_s)}, "v1v2"
+    for A in novas:
+        nome += A["prefixo"]
+        base_g = (base_g[0] + [A["X"][A["mg"]]], base_g[1] + [A["YG"][A["mg"]]])
+        base_s = (base_s[0] + [A["X"][A["ms"]]], base_s[1] + [A["YS"][A["ms"]]])
+        conjuntos[nome] = (base_g, base_s)
+    ultimo = nome
+    modelos, sup = {}, {}
+    for nome, ((xg, yg), (xs, ys)) in conjuntos.items():
+        Yg = np.vstack(yg); sup[nome] = Yg.sum(0)
         arq = saida / f"modelo_gemma2_{nome}.npz"
         if arq.exists():
             d = np.load(arq); modelos[nome] = (d["gW"], d["gb"], d["sW"], d["sb"]); print("já treinado:", arq.name); continue
-        Wg, bg = treinar(Xg, Yg); print(f"[{nome}] grupo: {len(Xg)} pedidos ({time.time() - t0:.0f}s)", flush=True)
-        Ws, bs = treinar(Xs, Ys); print(f"[{nome}] subclasse: {len(Xs)} pedidos ({time.time() - t0:.0f}s)", flush=True)
+        Xg = np.vstack(xg); Wg, bg = treinar(Xg, Yg)
+        print(f"[{nome}] grupo: {len(Xg)} pedidos ({time.time() - t0:.0f}s)", flush=True); del Xg
+        Xs, Ys = np.vstack(xs), np.vstack(ys); Ws, bs = treinar(Xs, Ys)
+        print(f"[{nome}] subclasse: {len(Xs)} pedidos ({time.time() - t0:.0f}s)", flush=True); del Xs, Ys
         np.savez_compressed(arq, gW=Wg, gb=bg, sW=Ws, sb=bs)
         modelos[nome] = (Wg, bg, Ws, bs)
 
-    # produção do pi-homol (mesmos vetores, para a comparação pareada)
     if a.producao:
         g = np.load(Path(a.producao).expanduser() / "ipc_gemma2_tr_r_main_group.npz")
         s = np.load(Path(a.producao).expanduser() / "ipc_gemma2_tr_r_subclass.npz")
         assert list(g["classes"]) == A1["G"] and list(s["classes"]) == A1["S"]
-        modelos["producao"] = (g["coef"], g["intercept"], s["coef"], s["intercept"])
+        modelos["producao"] = (g["coef"], g["intercept"], s["coef"], s["intercept"]); sup["producao"] = sup["v1v2"]
 
-    sup = {"v1v2": conjuntos["v1v2"][1].sum(0), "v1v2v3": conjuntos["v1v2v3"][1].sum(0)}
-    sup["producao"] = sup["v1v2"]
     partes = {"A1_validacao": (A1["X"][A1["idx"]["validation"]], A1["YG"][A1["idx"]["validation"]], A1["YS"][A1["idx"]["validation"]]),
               "A1_teste": (A1["X"][A1["idx"]["test"]], A1["YG"][A1["idx"]["test"]], A1["YS"][A1["idx"]["test"]])}
-    t3 = (A3["parte"] == "test") & A3["YG"].any(1)
-    partes["A3_teste"] = (A3["X"][t3], A3["YG"][t3], A3["YS"][t3])
+    for A in novas:
+        t = (A["parte"] == "test") & A["YG"].any(1)
+        partes[f"{A['prefixo']}_teste"] = (A["X"][t], A["YG"][t], A["YS"][t])
     res, pp = {"receita": f"logística OvR, Adam, {EPOCAS} épocas, λ={LAM}, TAC Gemma 2", "metricas": {}}, {}
     for nome, (Wg, bg, Ws, bs) in modelos.items():
         res["metricas"][nome] = {}
         for parte, (X, yg, ys) in partes.items():
             og, os_ = decodificar(X, Wg, bg, Ws, bs, A1["PAI"], len(A1["S"]))
             r, p = metricas(og, os_, yg, ys, sup[nome]); res["metricas"][nome][parte] = r; pp[(nome, parte)] = p
-    print("\n" + f"{'modelo':10s} {'parte':13s} {'grupo@1':>8s} {'grupo@3':>8s} {'grupo@5':>8s} {'sub@1':>7s} {'sub@3':>7s} {'rec@5 raros':>12s}")
+    print("\n" + f"{'modelo':12s} {'parte':13s} {'grupo@1':>8s} {'grupo@3':>8s} {'grupo@5':>8s} {'sub@1':>7s} {'sub@3':>7s} {'rec@5 raros':>12s}")
     for nome in modelos:
         for parte in partes:
             r = res["metricas"][nome][parte]
-            print(f"{nome:10s} {parte:13s} {r['grupo@1']:8.3f} {r['grupo@3']:8.3f} {r['grupo@5']:8.3f} "
+            print(f"{nome:12s} {parte:13s} {r['grupo@1']:8.3f} {r['grupo@3']:8.3f} {r['grupo@5']:8.3f} "
                   f"{r['subclasse@1']:7.3f} {r['subclasse@3']:7.3f} {r['recall@5_raros']:12.3f}")
     res["comparacoes"] = {}
-    print("\nDiferença pareada (p.p., IC 95%):")
-    for base in [b for b in ("producao", "v1v2") if b in modelos]:
-        for parte in ("A1_teste", "A3_teste"):
+    nomes = list(conjuntos)
+    bases = [b for b in ("producao",) if b in modelos] + ([nomes[-2]] if len(nomes) > 2 else [])
+    print(f"\nDiferença pareada de {ultimo} (p.p., IC 95%):")
+    for base in bases:
+        for parte in [p for p in partes if p != "A1_validacao"]:
             c = {}
             for j, col in enumerate(["grupo@1", "grupo@3", "subclasse@1", "subclasse@3"]):
-                d, lo, hi = bootstrap_pareado(pp[("v1v2v3", parte)][:, j], pp[(base, parte)][:, j]); c[col] = [d, lo, hi]
-            res["comparacoes"][f"v1v2v3 − {base} ({parte})"] = c
-            print(f"  v1v2v3 − {base:8s} {parte:9s} " + " | ".join(f"{k} {v[0]*100:+.1f} [{v[1]*100:+.1f}; {v[2]*100:+.1f}]" for k, v in c.items()))
+                d, lo, hi = bootstrap_pareado(pp[(ultimo, parte)][:, j], pp[(base, parte)][:, j]); c[col] = [d, lo, hi]
+            res["comparacoes"][f"{ultimo} − {base} ({parte})"] = c
+            print(f"  − {base:9s} {parte:9s} " + " | ".join(f"{k} {v[0]*100:+.1f} [{v[1]*100:+.1f}; {v[2]*100:+.1f}]" for k, v in c.items()))
 
-    # exportação da 3ª rodada no formato da API
-    pasta_api = saida / "ipc_models_rodada3"; pasta_api.mkdir(exist_ok=True)
-    Wg, bg, Ws, bs = modelos["v1v2v3"]
-    extra = {"treino": f"v1 ({len(tr1)} pedidos de 2026) + v2 ({int(r2['treino_grupo'].sum())}) + "
-                       f"v3 ({int(m3g.sum())} pedidos das RPIs de 2025)", "rodada": 3}
+    # exportação da última rodada no formato da API
+    rodada = 2 + len(novas)
+    pasta_api = saida / f"ipc_models_rodada{rodada}"; pasta_api.mkdir(exist_ok=True)
+    Wg, bg, Ws, bs = modelos[ultimo]
+    extra = {"treino": f"v1 ({len(tr1)} pedidos de 2026) + v2 ({int(r2['treino_grupo'].sum())})" +
+                       "".join(f" + {A['prefixo']} ({int(A['mg'].sum())})" for A in novas), "rodada": rodada}
     res["exportacao"] = {
         "main_group": exportar(pasta_api, Wg, bg, A1["G"], "main_group", A1, A1["YG"], A1["total"][A1["idx"]["validation"]], extra),
         "subclass": exportar(pasta_api, Ws, bs, A1["S"], "subclass", A1, A1["YS"], None, extra)}
     for k, v in res["exportacao"].items():
         print(f"[exportado {k}] limiar {v['limiar']:.3f} top_n {v['top_n']} | teste (só o nível) Hit@1 {v['teste_hit@1']:.3f}")
-    json.dump(res, open(saida / "resultados_rodada3_gemma2.json", "w"), ensure_ascii=False, indent=2)
-    print(f"\n-> {saida}/resultados_rodada3_gemma2.json e {pasta_api}/ ({time.time() - t0:.0f}s)")
+    json.dump(res, open(saida / f"resultados_rodada{rodada}_gemma2.json", "w"), ensure_ascii=False, indent=2)
+    print(f"\n-> {saida}/resultados_rodada{rodada}_gemma2.json e {pasta_api}/ ({time.time() - t0:.0f}s)")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ta1", type=Path, required=True); p.add_argument("--c1", type=Path, required=True)
     p.add_argument("--ta2", type=Path, required=True); p.add_argument("--c2", type=Path, required=True)
-    p.add_argument("--v3", type=Path, required=True); p.add_argument("--dataset3", type=Path, required=True)
+    p.add_argument("--extra", action="append", default=[], help="prefixo:pasta_vetores:dataset (repetível, em ordem)")
     p.add_argument("--producao", type=Path, help="semantic_api/ipc_models do pi-homol, para a comparação")
     p.add_argument("--saida", type=Path, default=RAIZ / "consulta_gemma/v3/saida")
     main(p.parse_args())

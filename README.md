@@ -16,9 +16,10 @@ Este repositório reúne os dados de rótulos, os scripts, os notebooks e os res
 > Na **prova independente** (7.888 pedidos inéditos de 2024–2025, só título e resumo), os Qwen 8B e 4B acertam o grupo
 > principal em 53% dos pedidos na 1ª sugestão e em 79% entre as 5 primeiras, cerca de 4,4 pontos acima do Gemma 2.
 >
-> **3ª rodada do Gemma 2 (modelo de produção), nov/2026:** com a Amostra 3 (18.695 pedidos das RPIs de 2025) no treino,
-> o grupo@1 sobe de 0,551 para **0,564** no teste da Amostra 1 (+1,3; IC 95% +0,1 a +2,4) e de 0,488 para **0,508** na
-> prova independente (+2,0; IC 95% +1,2 a +2,8). Pesos prontos para a API em `consulta_gemma/v3/modelos/` (seção 8).
+> **3ª e 4ª rodadas do Gemma 2 (modelo de produção), nov/2026:** com as Amostras 3 (RPIs de 2025) e 4 (RPIs de 2024)
+> no treino — 69 mil pedidos, o dobro da 2ª rodada —, o grupo@1 sobe de 0,551 para **0,581** no teste da Amostra 1 e de
+> 0,488 para **0,529** na prova independente (+4,1; IC 95% +3,2 a +5,0), empatando com o Qwen3-8B treinado nas Amostras
+> 1 + 2. Pesos da 4ª rodada prontos para a API em `consulta_gemma/v3/modelos/` (seção 8).
 
 ---
 
@@ -88,7 +89,16 @@ identificadores, os índices de divisão e os resultados. Os embeddings estão n
 - Divisão 80/10/10 estratificada pela 1ª subclasse, duplicados (mesmo título + resumo) sempre na mesma parte:
   15.027 treino, 1.836 validação, 1.832 teste. Os IPC antigos são levados à 2026.01 pela mesma concordância (seção 3).
 - Vetores Gemma 2 gerados na H200 do INPI por `consulta_gemma/v3/vetores_gemma2_v3_h200.ipynb`, conferidos contra os
-  vetores da amostra 1 (cosseno ≥ 0,9999 em 24 pedidos). Vetores e dataset ficam fora do repositório (Drive do INPI).
+  vetores da amostra 1 (cosseno ≥ 0,9999 em 24 pedidos). Vetores e dataset ficam fora do repositório: no Google Drive
+  em `Embeddings/Amostra_3/` (`v3_gemma2_vetores.tar.gz`, `dataset_ipc_v3.csv.gz`) e, para a H200, no Drive do INPI.
+
+### Amostra 4 (`dataset_ipc_a4`, nov/2026)
+- Documentos das RPIs de 2024 (53 edições, jan–dez), mesmo processo da Amostra 3 (`montar_dataset_v3.py`, com a
+  Amostra 3 também na lista de exclusão). De 34.400 documentos ficam **30.428**: saem os da prova (3.044, pelo número
+  ou pelo texto), da amostra 2 (415), da amostra 1 (37), da amostra 3 (pelo texto) e os sem resumo ou IPC (476).
+- Divisão 80/10/10 como na Amostra 3: 24.405 treino, 3.015 validação, 3.008 teste.
+- Vetores Gemma 2 na H200 pelo mesmo notebook (`AMOSTRA = "a4"`), conferência cosseno ≥ 0,9999. O nome "a4" evita
+  confusão com a prova independente (`prova_v4`). Google Drive: `Embeddings/Amostra_4/`.
 
 ## 3. Universo de rótulos e concordância da IPC
 
@@ -298,11 +308,31 @@ Leituras:
 - **Pedidos longos são mais fáceis** (reivindicações extensas e técnicas), desde que o token final seja preservado.
 - Custo: Qwen 8B ≈ 16 GB de GPU para gerar vetores; 4B ≈ 8 GB; Gemma 2 (300M) roda em CPU/Mac.
 
+### 4ª rodada do Gemma 2 (produção) — treino com as Amostras 1 + 2 + 3 + 4
+
+Mesma receita, treino de **69.015 pedidos** no grupo (13.565 + 18.629 + 14.018 + 22.803) e 72.632 na subclasse.
+Script: `consulta_gemma/v3/treino_rodadas_gemma2.py` (treina as rodadas de forma cumulativa e compara a última com a
+produção e com a anterior); prova: `consulta_gemma/v3/avaliar_prova_rodadas.py`.
+
+| Avaliação (grupo@1) | 2ª rodada | 3ª rodada | **4ª rodada** | 4ª − 3ª (IC 95%) |
+|---|---|---|---|---|
+| Teste da amostra 1 (2.918) | 0,551 | 0,564 | **0,581** | +1,7 [+0,7; +2,8] |
+| Prova independente (7.479, só TA) | 0,488 | 0,508 | **0,529** | +2,1 [+1,3; +2,9] |
+| Teste da amostra 4 (3.008, RPIs 2024) | 0,577 | 0,604 | **0,631** | +2,7 [+1,6; +3,8] |
+| Teste da amostra 3 (1.832, RPIs 2025) | 0,576 | 0,619 | 0,620 | +0,2 [−1,2; +1,7] |
+
+- Na prova, contra a 2ª rodada: grupo@1 **+4,1** [+3,2; +5,0], grupo@3 +3,4, grupo@5 +2,9, subclasse@1 +2,4. Os três
+  recortes melhoram (publicação 2024–25: 0,525 → 0,569; depósito 2024: 0,432 → 0,467; depósito 2025: 0,411 → 0,450).
+- O ganho por rodada não diminuiu (+2,0 e +2,1 pontos na prova). Com 0,529 na prova, o Gemma 2 (300M parâmetros,
+  já em produção) alcança o Qwen3-8B treinado nas Amostras 1 + 2 (0,53).
+- `consulta_gemma/v3/modelos/` guarda os pesos da **4ª rodada** no formato da API; os da 3ª ficam no histórico do git.
+  Métricas: `consulta_gemma/v3/resultados/resultados_rodada4_gemma2.json` e `resultados_prova_v4_rodada4.json`.
+
 ### 3ª rodada do Gemma 2 (produção) — treino com as Amostras 1 + 2 + 3
 
 Mesma receita do modelo em produção (logística OvR, Adam, 30 épocas, TAC, universo da amostra 1), só com mais dados:
 treino de **46.212 pedidos** no grupo (13.565 + 18.629 + 14.018) e 48.451 na subclasse. Script:
-`consulta_gemma/v3/treino_v1v2v3_gemma2.py`. O retreino só com v1+v2 reproduz **exatamente** o modelo em produção
+`consulta_gemma/v3/treino_rodadas_gemma2.py`. O retreino só com v1+v2 reproduz **exatamente** o modelo em produção
 (mesmas métricas em todas as partes), o que confere vetores e rótulos.
 
 | Avaliação | Métrica | Produção (v1+v2) | 3ª rodada (v1+v2+v3) | Diferença (IC 95%) |
@@ -317,13 +347,12 @@ treino de **46.212 pedidos** no grupo (13.565 + 18.629 + 14.018) e 48.451 na sub
 | | subclasse@1 | 0,656 | 0,666 | +0,9 [+0,2; +1,6] |
 
 - Na prova, os três recortes melhoram no grupo@1: publicação 2024–25 +2,2; depósito 2024 +1,8; depósito 2025 +1,4.
-  A avaliação (`consulta_gemma/v3/avaliar_prova_rodada3.py`) reproduz antes os números publicados da produção.
+  A avaliação (`consulta_gemma/v3/avaliar_prova_rodadas.py`) reproduz antes os números publicados da produção.
 - O recall@5 dos grupos "raros" cai (0,318 → 0,253 no teste da amostra 1), mas "raro" é definido pelo suporte no
   treino de cada modelo (< 10 pedidos): com mais dados, os que continuam raros são os mais difíceis. Falta comparar
   com uma definição fixa.
-- Pesos no formato da API (`coef`, `intercept`, `classes`, limiar e `top_n` escolhidos na validação da amostra 1):
-  `consulta_gemma/v3/modelos/ipc_gemma2_tr_r_{main_group,subclass}.npz` — substituem os de
-  `semantic_api/ipc_models` do pi-homol. Métricas completas em `consulta_gemma/v3/resultados/`.
+- Pesos no formato da API (`coef`, `intercept`, `classes`, limiar e `top_n` escolhidos na validação da amostra 1),
+  publicados no pi-homol em 29/11/2026 e substituídos pelos da 4ª rodada. Métricas em `consulta_gemma/v3/resultados/`.
 
 ### Prova independente — pedidos inéditos de 2024 e 2025
 
@@ -500,13 +529,14 @@ consulta_gemma/                  pipeline Gemma 2 (produção da API)
     poc1_rotulos.csv.gz, poc1_universo.json, vetores/v2_rotulos_e_ref.npz
     modelos/                     pesos v1+v2 (média TA+C): Qwen 0.6B, 4B, 8B e BGE-M3
     resultados/                  métricas e acertos por pedido de cada experimento; resultados_prova_v4.json = prova independente
-  v3/                            3ª rodada do Gemma 2 (Amostras 1 + 2 + 3)
-    vetores_gemma2_v3_h200.ipynb vetores Gemma 2 TA/Claims da amostra 3 na H200 (com conferência contra a amostra 1)
-    treino_v1v2v3_gemma2.py      treino v1+v2 (reprodução) e v1+v2+v3, avaliação pareada e exportação para a API
-    avaliar_prova_rodada3.py     prova independente: produção × 3ª rodada
-    modelos/                     ipc_gemma2_tr_r_{main_group,subclass}.npz da 3ª rodada (formato da API)
-    resultados/                  métricas da 3ª rodada (amostras 1 e 3) e da prova
-preparacao_dados/montar_dataset_v3.py   montagem da amostra 3 (dataset_ipc_v3)
+  v3/                            3ª e 4ª rodadas do Gemma 2 (Amostras 1 + 2 + 3 + 4)
+    vetores_gemma2_h200.ipynb    vetores Gemma 2 TA/Claims de uma amostra nova na H200 (parâmetro AMOSTRA; conferência
+                                 contra a amostra 1)
+    treino_rodadas_gemma2.py     treino cumulativo (v1+v2, +v3, +a4…), avaliação pareada e exportação para a API
+    avaliar_prova_rodadas.py     prova independente: produção × rodadas novas
+    modelos/                     ipc_gemma2_tr_r_{main_group,subclass}.npz da rodada mais recente (formato da API)
+    resultados/                  métricas das rodadas 3 e 4 (amostras 1, 3 e 4) e da prova
+preparacao_dados/montar_dataset_v3.py   montagem das amostras 3 e 4 (dataset_ipc_v3, dataset_ipc_a4)
 revisao_llm/                     revisão das sugestões do classificador por LLM com acesso à IPC completa (LEIAME.md)
 TF-IDF/                          linha de base TF-IDF (scripts, resultados, LEIAME.md)
 ```

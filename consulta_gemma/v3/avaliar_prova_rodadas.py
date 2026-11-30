@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prova independente (v4, 7.888 pedidos inéditos de 2024–2025) do classificador Gemma 2: produção × 3ª rodada.
+"""Prova independente (v4, 7.888 pedidos inéditos de 2024–2025) do classificador Gemma 2: produção × rodadas novas.
 
 Mesma avaliação do notebook prova_classificador_ipc_v4.ipynb (célula 5): vetores TA do EmbeddingGemma 2
 (resultados_prova_v4/vetores/gemma_TA.npy, na ordem de prova_v4_rotulos.json.gz), decodificação hierárquica,
@@ -8,7 +8,8 @@ A linha "produção" tem de reproduzir resultados_prova_v4.json (Gemma 2 (produ�
 
     python consulta_gemma/v3/avaliar_prova_rodada3.py --vetores gemma_TA.npy --rotulos prova_v4_rotulos.json.gz \
         --producao ~/Downloads/patenteia_search_ref/semantic_api/ipc_models \
-        --rodada3 consulta_gemma/v3/saida/ipc_models_rodada3
+        --rodada "rodada 3=consulta_gemma/v3/saida/ipc_models_rodada3" --rodada "rodada 4=consulta_gemma/v3/saida/ipc_models_rodada4"
+(a comparação pareada é da última rodada contra a produção e contra a penúltima)
 """
 import argparse, gzip, json
 from pathlib import Path
@@ -65,8 +66,10 @@ def main(a):
     conj = {"Publicação 2024-25": am == "pub2024_25", "Depósito 2024": am == "dep2024",
             "Depósito 2025": am == "dep2025", "TOTAL": np.ones(N, bool)}
     R, P = {}, {}
-    for nome, pasta in (("produção (rodada 2)", a.producao), ("rodada 3", a.rodada3)):
+    rodadas = [("produção (rodada 2)", a.producao)] + [tuple(x.split("=", 1)) for x in a.rodada]
+    for nome, pasta in rodadas:
         R[nome], P[nome] = avaliar(*notas(V, pasta), YG, YS, conj)
+    ultima = rodadas[-1][0]
 
     pub = json.load(open(PUBLICADO))["resultados"]["Gemma 2 (produção)"]["TOTAL"]
     rep = R["produção (rodada 2)"]["TOTAL"]
@@ -77,15 +80,18 @@ def main(a):
         for nome in R:
             r = R[nome][c]
             print(f"{c:20s} {nome:20s} {r['n']:5d} " + " ".join(f"{r[k]:6.3f}" for k in ("g@1", "g@3", "g@5", "P@5", "R@5", "s@1", "s@3")))
-    rng = np.random.default_rng(0); mg = YG.any(1); ms = YS.any(1); comp = {}
-    print("\nrodada 3 − produção, total (p.p., IC 95%):")
-    for k in ("g@1", "g@3", "g@5", "s@1", "s@3"):
-        m = ms if k.startswith("s") else mg
-        d = P["rodada 3"][k][m].astype(float) - P["produção (rodada 2)"][k][m].astype(float)
-        boot = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(2000)]
-        lo, hi = np.percentile(boot, [2.5, 97.5]); comp[k] = [float(d.mean()), float(lo), float(hi)]
-        print(f"  {k}: {d.mean()*100:+.1f} [{lo*100:+.1f}; {hi*100:+.1f}]")
-    saida = Path(a.rodada3).expanduser().parent / "resultados_prova_v4_rodada3.json"
+    mg = YG.any(1); ms = YS.any(1); comp = {}
+    bases = [rodadas[0][0]] + ([rodadas[-2][0]] if len(rodadas) > 2 else [])
+    for base in bases:
+        rng = np.random.default_rng(0); comp[base] = {}
+        print(f"\n{ultima} − {base}, total (p.p., IC 95%):")
+        for k in ("g@1", "g@3", "g@5", "s@1", "s@3"):
+            m = ms if k.startswith("s") else mg
+            d = P[ultima][k][m].astype(float) - P[base][k][m].astype(float)
+            boot = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(2000)]
+            lo, hi = np.percentile(boot, [2.5, 97.5]); comp[base][k] = [float(d.mean()), float(lo), float(hi)]
+            print(f"  {k}: {d.mean()*100:+.1f} [{lo*100:+.1f}; {hi*100:+.1f}]")
+    saida = Path(rodadas[-1][1]).expanduser().parent / f"resultados_prova_v4_{ultima.replace(' ', '')}.json"
     json.dump({"resultados": R, "comparacao_total": comp}, open(saida, "w"), ensure_ascii=False, indent=1)
     print("\n->", saida)
 
@@ -93,5 +99,6 @@ def main(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--vetores", type=Path, required=True); p.add_argument("--rotulos", type=Path, required=True)
-    p.add_argument("--producao", type=Path, required=True); p.add_argument("--rodada3", type=Path, required=True)
+    p.add_argument("--producao", type=Path, required=True)
+    p.add_argument("--rodada", action="append", required=True, help='"nome=pasta com os .npz" (repetível, em ordem)')
     main(p.parse_args())

@@ -23,3 +23,5 @@ conferencia_a1_gemma2.npz
 v3_gemma2/
 vetores_gemma2/
 revisao_llm/saida/
+a4_gemma2/
+*.log
