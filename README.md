@@ -20,6 +20,10 @@ Este repositório reúne os dados de rótulos, os scripts, os notebooks e os res
 > no treino — 69 mil pedidos, o dobro da 2ª rodada —, o grupo@1 sobe de 0,551 para **0,581** no teste da Amostra 1 e de
 > 0,488 para **0,529** na prova independente (+4,1; IC 95% +3,2 a +5,0), empatando com o Qwen3-8B treinado nas Amostras
 > 1 + 2. Pesos da 4ª rodada prontos para a API em `consulta_gemma/v3/modelos/` (seção 8).
+>
+> **Qwen3-Embedding-4B na 4ª rodada (mesmas amostras):** grupo@1 **0,597** no teste da Amostra 1 e **0,567** na prova —
+> acima do Gemma 2 na 4ª rodada em todas as avaliações, com IC pareado acima de zero (prova: +3,8 [+2,8; +4,7]).
+> Adotá-lo no pi-homol exige trocar o modelo de embeddings da API (seção 8).
 
 ---
 
@@ -308,11 +312,53 @@ Leituras:
 - **Pedidos longos são mais fáceis** (reivindicações extensas e técnicas), desde que o token final seja preservado.
 - Custo: Qwen 8B ≈ 16 GB de GPU para gerar vetores; 4B ≈ 8 GB; Gemma 2 (300M) roda em CPU/Mac.
 
+### Qwen3-Embedding-4B na 4ª rodada — mesmas amostras, mesmo treino
+
+Vetores das Amostras 3 e 4 gerados na H200 pelo `consulta_gemma/qwen8b/embeddings_qwen3.ipynb` (o mesmo das Amostras
+1 e 2), conferidos antes contra 24 pedidos da Amostra 1 (`consulta_gemma/v3/conferir_vetores.py`: cosseno ≥ 0,9998
+em TA e C). Treino com `treino_rodadas.py --nome qwen4b` (GPU); o retreino v1+v2 reproduz exatamente
+`consulta_gemma/qwen8b/modelos/modelo_qwen4b_media_v1v2.npz`, e a prova reproduz o publicado (0,531).
+
+| Avaliação (grupo@1) | Qwen 4B v1+v2 | Qwen 4B 4ª rodada | Gemma 2 4ª rodada | Qwen − Gemma, pareado (IC 95%) |
+|---|---|---|---|---|
+| Teste da amostra 1 (2.918) | 0,573 | **0,597** | 0,581 | +1,6 [+0,2; +2,9] |
+| Prova independente (7.479, só TA) | 0,531 | **0,567** | 0,529 | +3,8 [+2,8; +4,7] |
+| Teste da amostra 4 (2.811) | 0,595 | **0,656** | 0,631 | +2,5 [+1,0; +4,0] |
+| Teste da amostra 3 (1.728) | 0,604 | **0,656** | 0,620 | +3,5 [+1,7; +5,5] |
+
+- Na prova, a 4ª rodada do Qwen 4B ganha +3,5 [+2,6; +4,4] sobre o seu v1+v2; subclasse@1 0,707 (Gemma: 0,681).
+- Comparação pareada completa (grupo@1/3/5, subclasse@1/3, nas quatro avaliações) em
+  `consulta_gemma/v3/resultados/comparacao_gemma2_qwen4b_rodada4.json`, feita por `comparar_modelos.py`.
+
+**Todos os níveis (seção, classe, subclasse, grupo).** Seção e classe não têm modelo próprio: são derivadas do ranking
+de subclasses, com o escore da melhor subclasse dentro de cada classe (ou seção), a mesma regra que liga subclasse a
+grupo. Gemma 2 → Qwen 4B, ambos na 4ª rodada; diferença pareada em p.p. (IC 95%):
+
+| Nível | Teste da amostra 1 (2.918) | Prova (7.479) | Teste da amostra 4 (2.811) | Teste da amostra 3 (1.728) |
+|---|---|---|---|---|
+| seção@1 | 0,879 → 0,889 (+1,0 [+0,1; +1,9]) | 0,866 → 0,880 (+1,4 [+0,7; +2,0]) | 0,902 → 0,912 (+1,0 [+0,1; +2,0]) | 0,903 → 0,903 (+0,0 [−1,2; +1,2]) |
+| seção@3 | 0,988 → 0,987 (−0,1 [−0,4; +0,3]) | 0,986 → 0,987 (+0,1 [−0,1; +0,4]) | 0,988 → 0,991 (+0,3 [−0,0; +0,7]) | 0,993 → 0,990 (−0,3 [−0,7; +0,1]) |
+| classe@1 | 0,814 → 0,826 (+1,2 [+0,1; +2,3]) | 0,790 → 0,811 (+2,0 [+1,3; +2,8]) | 0,848 → 0,863 (+1,5 [+0,5; +2,5]) | 0,838 → 0,852 (+1,4 [+0,0; +2,8]) |
+| classe@3 | 0,943 → 0,950 (+0,7 [−0,0; +1,4]) | 0,938 → 0,947 (+0,9 [+0,4; +1,4]) | 0,959 → 0,968 (+0,9 [+0,3; +1,5]) | 0,957 → 0,962 (+0,5 [−0,2; +1,3]) |
+| subclasse@1 | 0,735 → 0,750 (+1,5 [+0,2; +2,8]) | 0,703 → 0,729 (+2,7 [+1,8; +3,5]) | 0,772 → 0,794 (+2,2 [+1,0; +3,5]) | 0,768 → 0,791 (+2,3 [+0,6; +3,8]) |
+| subclasse@3 | 0,892 → 0,906 (+1,4 [+0,6; +2,3]) | 0,878 → 0,897 (+1,9 [+1,3; +2,5]) | 0,922 → 0,938 (+1,6 [+0,8; +2,4]) | 0,924 → 0,925 (+0,1 [−0,9; +1,1]) |
+| grupo@1 | 0,581 → 0,597 (+1,6 [+0,2; +2,9]) | 0,529 → 0,567 (+3,8 [+2,8; +4,8]) | 0,631 → 0,656 (+2,5 [+1,0; +3,9]) | 0,620 → 0,656 (+3,5 [+1,7; +5,4]) |
+
+A vantagem do Qwen cresce com a profundidade: pequena na seção, maior no grupo. No top-3 de seção os dois
+modelos já ficam perto de 99% e empatam. Nesta tabela todos os níveis usam os
+mesmos pedidos (os que têm grupo no universo); por isso a subclasse@1 da prova difere um pouco da que
+`avaliar_prova_rodadas.py` calcula sobre os pedidos com subclasse no universo. Arquivo:
+`consulta_gemma/v3/resultados/comparacao_gemma2_qwen4b_rodada4_niveis.json`.
+- Pesos (formato do repositório): `consulta_gemma/v3/modelos/modelo_qwen4b_media_v1v2v3a4.npz`. Vetores das amostras 3
+  e 4 no Drive do INPI (`qwen4b_v3/`, `qwen4b_a4/`).
+- Para levar ao pi-homol seria preciso servir o Qwen3-Embedding-4B na API (≈ 8 GB de GPU em bf16, mais lento que o
+  Gemma 2 por consulta) e gerar vetores 2.560-d para os pedidos consultados; a busca semântica não precisa mudar.
+
 ### 4ª rodada do Gemma 2 (produção) — treino com as Amostras 1 + 2 + 3 + 4
 
 Mesma receita, treino de **69.015 pedidos** no grupo (13.565 + 18.629 + 14.018 + 22.803) e 72.632 na subclasse.
-Script: `consulta_gemma/v3/treino_rodadas_gemma2.py` (treina as rodadas de forma cumulativa e compara a última com a
-produção e com a anterior); prova: `consulta_gemma/v3/avaliar_prova_rodadas.py`.
+Script: `consulta_gemma/v3/treino_rodadas.py` (treina as rodadas de forma cumulativa, para qualquer modelo de
+embeddings, e compara a última com a produção e com a anterior); prova: `consulta_gemma/v3/avaliar_prova_rodadas.py`.
 
 | Avaliação (grupo@1) | 2ª rodada | 3ª rodada | **4ª rodada** | 4ª − 3ª (IC 95%) |
 |---|---|---|---|---|
@@ -332,7 +378,7 @@ produção e com a anterior); prova: `consulta_gemma/v3/avaliar_prova_rodadas.py
 
 Mesma receita do modelo em produção (logística OvR, Adam, 30 épocas, TAC, universo da amostra 1), só com mais dados:
 treino de **46.212 pedidos** no grupo (13.565 + 18.629 + 14.018) e 48.451 na subclasse. Script:
-`consulta_gemma/v3/treino_rodadas_gemma2.py`. O retreino só com v1+v2 reproduz **exatamente** o modelo em produção
+`consulta_gemma/v3/treino_rodadas.py`. O retreino só com v1+v2 reproduz **exatamente** o modelo em produção
 (mesmas métricas em todas as partes), o que confere vetores e rótulos.
 
 | Avaliação | Métrica | Produção (v1+v2) | 3ª rodada (v1+v2+v3) | Diferença (IC 95%) |
@@ -532,10 +578,14 @@ consulta_gemma/                  pipeline Gemma 2 (produção da API)
   v3/                            3ª e 4ª rodadas do Gemma 2 (Amostras 1 + 2 + 3 + 4)
     vetores_gemma2_h200.ipynb    vetores Gemma 2 TA/Claims de uma amostra nova na H200 (parâmetro AMOSTRA; conferência
                                  contra a amostra 1)
-    treino_rodadas_gemma2.py     treino cumulativo (v1+v2, +v3, +a4…), avaliação pareada e exportação para a API
-    avaliar_prova_rodadas.py     prova independente: produção × rodadas novas
-    modelos/                     ipc_gemma2_tr_r_{main_group,subclass}.npz da rodada mais recente (formato da API)
-    resultados/                  métricas das rodadas 3 e 4 (amostras 1, 3 e 4) e da prova
+    treino_rodadas.py            treino cumulativo (v1+v2, +v3, +a4…) para qualquer modelo (Gemma 2, Qwen 4B), avaliação
+                                 pareada e exportação (API do pi-homol para o Gemma 2; formato do repositório para os demais)
+    avaliar_prova_rodadas.py     prova independente: referência × rodadas novas (pesos da API ou do repositório)
+    conferir_vetores.py          confere vetores recém-gerados contra os já usados (cosseno por pedido)
+    comparar_modelos.py          comparação pareada entre dois modelos de embeddings nos mesmos pedidos
+    modelos/                     ipc_gemma2_tr_r_{main_group,subclass}.npz da rodada mais recente (formato da API) e
+                                 modelo_qwen4b_media_v1v2v3a4.npz (Qwen 4B, 4ª rodada)
+    resultados/                  métricas das rodadas 3 e 4 (Gemma 2 e Qwen 4B), da prova e da comparação pareada
 preparacao_dados/montar_dataset_v3.py   montagem das amostras 3 e 4 (dataset_ipc_v3, dataset_ipc_a4)
 revisao_llm/                     revisão das sugestões do classificador por LLM com acesso à IPC completa (LEIAME.md)
 TF-IDF/                          linha de base TF-IDF (scripts, resultados, LEIAME.md)
