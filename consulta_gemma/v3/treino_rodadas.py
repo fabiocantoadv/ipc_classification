@@ -178,6 +178,7 @@ def amostra_nova(prefixo, vetores, dataset, A1):
     if "," in vetores:
         p_ta, p_c = vetores.split(",", 1)
         X = tac(vetores_alinhados(p_ta, ids_ds), vetores_alinhados(p_c, ids_ds))
+        ids = ids_ds
     else:
         pasta = Path(vetores)
         ids = [r["numero_base"] for r in csv.DictReader(open(pasta / f"{prefixo}_ids.csv", encoding="utf-8"))]

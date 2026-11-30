@@ -25,3 +25,5 @@ vetores_gemma2/
 revisao_llm/saida/
 a4_gemma2/
 *.log
+qwen4b_a*/
+qwen4b_v3/
