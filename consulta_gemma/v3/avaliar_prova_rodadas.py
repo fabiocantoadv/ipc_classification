@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Prova independente (v4, 7.888 pedidos inéditos de 2024–2025) do classificador Gemma 2: produção × rodadas novas.
 
-Mesma avaliação do notebook prova_classificador_ipc_v4.ipynb (célula 5): vetores TA do EmbeddingGemma 2
-(resultados_prova_v4/vetores/gemma_TA.npy, na ordem de prova_v4_rotulos.json.gz), decodificação hierárquica,
+Mesma avaliação do notebook prova_classificador_ipc_v4.ipynb (célula 5): vetores TA do modelo
+(resultados_prova_v4/vetores/gemma_TA.npy, qwen3-4b_TA.npy…, na ordem de prova_v4_rotulos.json.gz), decodificação hierárquica,
 grupo Hit@1/3/5, Precisão@5, Revocação@5 e subclasse Hit@1/3 por conjunto, e bootstrap pareado no total.
-A linha "produção" tem de reproduzir resultados_prova_v4.json (Gemma 2 (produção), grupo@1 total 0,488).
+A primeira linha (pesos de referência) tem de reproduzir resultados_prova_v4.json (Gemma 2: grupo@1 0,488).
+Qwen 4B: --vetores qwen3-4b_TA.npy --producao consulta_gemma/qwen8b/modelos/modelo_qwen4b_media_v1v2.npz
+         --nome-base "Qwen 4B v1+v2" --publicado Qwen3-4B --rodada "Qwen 4B rodada 4=<modelo_qwen4b_media_v1v2v3a4.npz>"
 
     python consulta_gemma/v3/avaliar_prova_rodada3.py --vetores gemma_TA.npy --rotulos prova_v4_rotulos.json.gz \
         --producao ~/Downloads/patenteia_search_ref/semantic_api/ipc_models \
@@ -27,12 +29,19 @@ def ls(z):
     return -np.logaddexp(0, -z)
 
 
-def notas(V, pasta):
-    pasta = Path(pasta).expanduser()
-    g = np.load(pasta / "ipc_gemma2_tr_r_main_group.npz"); s = np.load(pasta / "ipc_gemma2_tr_r_subclass.npz")
-    pg = [list(g["classes"]).index(c) for c in GRUPOS]; ps = [list(s["classes"]).index(c) for c in SUB]
+def notas(V, caminho):
+    """Pesos no formato da API (pasta com ipc_gemma2_tr_r_*.npz) ou do repositório (arquivo .npz com grupo_W…)."""
+    caminho = Path(caminho).expanduser()
+    if caminho.is_dir():
+        g = np.load(caminho / "ipc_gemma2_tr_r_main_group.npz"); s = np.load(caminho / "ipc_gemma2_tr_r_subclass.npz")
+        Wg, bg, cg, Ws, bs, cs = g["coef"], g["intercept"], list(g["classes"]), s["coef"], s["intercept"], list(s["classes"])
+    else:
+        z = np.load(caminho, allow_pickle=True)
+        Wg, bg, cg = z["grupo_W"], z["grupo_b"], [str(x) for x in z["grupos"]]
+        Ws, bs, cs = z["subclasse_W"], z["subclasse_b"], [str(x) for x in z["subclasses"]]
+    pg = [cg.index(c) for c in GRUPOS]; ps = [cs.index(c) for c in SUB]
     X = V.astype(np.float32); X /= np.linalg.norm(X, axis=1, keepdims=True)
-    return (X @ g["coef"].T + g["intercept"])[:, pg], (X @ s["coef"].T + s["intercept"])[:, ps]
+    return (X @ Wg.T + bg)[:, pg], (X @ Ws.T + bs)[:, ps]
 
 
 def avaliar(Sg, Ss, YG, YS, conjuntos):
@@ -66,14 +75,14 @@ def main(a):
     conj = {"Publicação 2024-25": am == "pub2024_25", "Depósito 2024": am == "dep2024",
             "Depósito 2025": am == "dep2025", "TOTAL": np.ones(N, bool)}
     R, P = {}, {}
-    rodadas = [("produção (rodada 2)", a.producao)] + [tuple(x.split("=", 1)) for x in a.rodada]
+    rodadas = [(a.nome_base, a.producao)] + [tuple(x.split("=", 1)) for x in a.rodada]
     for nome, pasta in rodadas:
         R[nome], P[nome] = avaliar(*notas(V, pasta), YG, YS, conj)
     ultima = rodadas[-1][0]
 
-    pub = json.load(open(PUBLICADO))["resultados"]["Gemma 2 (produção)"]["TOTAL"]
-    rep = R["produção (rodada 2)"]["TOTAL"]
-    print(f"conferência com a prova publicada: grupo@1 {rep['g@1']:.3f} (publicado {pub['g@1']:.3f}) | "
+    pub = json.load(open(PUBLICADO))["resultados"][a.publicado]["TOTAL"]
+    rep = R[rodadas[0][0]]["TOTAL"]
+    print(f"conferência com a prova publicada ({a.publicado}): grupo@1 {rep['g@1']:.3f} (publicado {pub['g@1']:.3f}) | "
           f"subclasse@1 {rep['s@1']:.3f} (publicado {pub['s@1']:.3f})\n")
     print(f"{'conjunto':20s} {'modelo':20s} {'n':>5s} {'g@1':>6s} {'g@3':>6s} {'g@5':>6s} {'P@5':>6s} {'R@5':>6s} {'s@1':>6s} {'s@3':>6s}")
     for c in conj:
@@ -99,6 +108,8 @@ def main(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--vetores", type=Path, required=True); p.add_argument("--rotulos", type=Path, required=True)
-    p.add_argument("--producao", type=Path, required=True)
+    p.add_argument("--producao", type=Path, required=True, help="pesos de referência (pasta da API ou .npz do repositório)")
+    p.add_argument("--nome-base", default="produção (rodada 2)", help="rótulo dos pesos de referência")
+    p.add_argument("--publicado", default="Gemma 2 (produção)", help="linha de resultados_prova_v4.json para conferir")
     p.add_argument("--rodada", action="append", required=True, help='"nome=pasta com os .npz" (repetível, em ordem)')
     main(p.parse_args())

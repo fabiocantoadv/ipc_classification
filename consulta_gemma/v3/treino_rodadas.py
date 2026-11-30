@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Rodadas do classificador IPC de produção (EmbeddingGemma 2, TAC): treino com as Amostras 1 + 2 + amostras novas.
+"""Rodadas do classificador IPC (TAC = média TA + C) com as Amostras 1 + 2 + amostras novas, para qualquer modelo de
+embeddings (EmbeddingGemma 2 de produção, Qwen3-Embedding 4B…).
 
 Mesma receita do modelo em produção no pi-homol (consulta_gemma/export_v2.py): logística um-contra-todos com Adam
 (lr 0,02, lotes de 1.024, 30 épocas, λ = 0, mesma semente), vetores TAC = média normalizada de TA e Claims,
@@ -18,12 +19,17 @@ Avaliação: validação e teste da Amostra 1 (árbitro de todas as rodadas), te
 (bootstrap) com o modelo em produção e com a reprodução v1v2. Exporta os .npz da 3ª rodada no formato do
 semantic_api/ipc_models do pi-homol (limiar e top_n escolhidos na validação da Amostra 1, como no export_v2).
 
-    python consulta_gemma/v3/treino_v1v2v3_gemma2.py \
-        --ta1 vetores_gemma2/TA --c1 vetores_gemma2/Claims \
-        --ta2 vetores_gemma2_a2/v2_gemma2_ta.npy --c2 vetores_gemma2_a2/v2_gemma2_claims.npy \
+Gemma 2 (exporta no formato da API do pi-homol):
+    python consulta_gemma/v3/treino_rodadas.py --nome gemma2 \
+        --ta1 vetores_gemma2/TA --c1 vetores_gemma2/Claims --ta2 v2_gemma2_ta.npy --c2 v2_gemma2_claims.npy \
         --extra v3:v3_gemma2:dataset_ipc_v3.csv --extra a4:a4_gemma2:dataset_ipc_a4.csv \
         --producao ~/Downloads/patenteia_search_ref/semantic_api/ipc_models
-Só precisa de numpy.
+Qwen3-Embedding 4B (pastas de blocos do embeddings_qwen3.ipynb; exporta no formato do repositório, grupo_W…):
+    python consulta_gemma/v3/treino_rodadas.py --nome qwen4b \
+        --ta1 qwen4b_a1/4B_TA --c1 qwen4b_a1/4B_C --ta2 qwen4b_a2/4B_TA --c2 qwen4b_a2/4B_C \
+        --extra v3:v3/4B/TA,v3/4B/C:dataset_ipc_v3.csv --extra a4:a4/4B/TA,a4/4B/C:dataset_ipc_a4.csv \
+        --referencia consulta_gemma/qwen8b/modelos/modelo_qwen4b_media_v1v2.npz
+Só precisa de numpy (usa torch na GPU para o treino, se houver; mesma receita).
 """
 from __future__ import annotations
 import argparse, csv, gzip, hashlib, json, sys, time
@@ -44,7 +50,14 @@ GEMMA_REVISION = "f9972ac22e696a105c482202646979e33e4b5a1e"
 
 # ------------------------------------------------------------------------------------------------ receita
 def treinar(X, Y):
-    """hierarquia_piloto.train_flat: logística OvR com Adam (receita da produção)."""
+    """hierarquia_piloto.train_flat: logística OvR com Adam (receita da produção). Na GPU, a mesma conta em PyTorch
+    (mesma inicialização, mesmos lotes pela mesma semente — como o classificador_ipc_qwen8b.ipynb)."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return treinar_torch(X, Y, torch)
+    except ImportError:
+        pass
     Y = Y.astype(np.float32); K, dim = Y.shape[1], X.shape[1]
     W = np.zeros((K, dim), np.float32)
     prior = Y.mean(0).clip(1e-4, 1 - 1e-4); c = np.log(prior / (1 - prior)).astype(np.float32)
@@ -59,6 +72,25 @@ def treinar(X, Y):
                 m_ *= 0.9; m_ += 0.1 * g_; v_ *= 0.999; v_ += 0.001 * g_ * g_
                 p_ -= LR * (m_ / (1 - 0.9 ** t)) / (np.sqrt(v_ / (1 - 0.999 ** t)) + 1e-8)
     return W, c
+
+
+def treinar_torch(X, Y, torch):
+    d = "cuda"
+    X = torch.as_tensor(np.ascontiguousarray(X, np.float32), device=d); Y = torch.as_tensor(Y, dtype=torch.float32, device=d)
+    K, dim = Y.shape[1], X.shape[1]
+    W = torch.zeros((K, dim), device=d)
+    prior = Y.mean(0).clamp(1e-4, 1 - 1e-4); c = torch.log(prior / (1 - prior))
+    mW, vW, mc, vc = torch.zeros_like(W), torch.zeros_like(W), torch.zeros_like(c), torch.zeros_like(c)
+    rng = np.random.default_rng(SEMENTE); n = len(X); t = 0
+    for _ in range(EPOCAS):
+        for idx in np.array_split(rng.permutation(n), max(1, n // LOTE)):
+            t += 1
+            ii = torch.as_tensor(idx, device=d); xb = X[ii]
+            err = (torch.sigmoid(xb @ W.T + c) - Y[ii]) / len(idx)
+            for p_, g_, m_, v_ in ((W, err.T @ xb + LAM * W, mW, vW), (c, err.sum(0), mc, vc)):
+                m_.mul_(0.9).add_(0.1 * g_); v_.mul_(0.999).add_(0.001 * g_ * g_)
+                p_.sub_(LR * (m_ / (1 - 0.9 ** t)) / (torch.sqrt(v_ / (1 - 0.999 ** t)) + 1e-8))
+    return W.cpu().numpy(), c.cpu().numpy()
 
 
 def log_sig(z):
@@ -97,11 +129,23 @@ def amostra1(ta, c):
                 PAI=np.array([spos[g[:4]] for g in G]))
 
 
+def vetores_alinhados(caminho, ids, tirar_zeros=False):
+    """Vetores de um .npy (já na ordem de `ids`) ou de uma pasta de blocos (embeddings*/pedidos* ou ids*), alinhados a `ids`."""
+    caminho = Path(caminho)
+    if caminho.is_file():
+        V = np.load(caminho); assert len(V) == len(ids), (caminho, len(V), len(ids)); return V
+    V, lidos = ler_vetores(caminho)
+    chave = (lambda x: x.lstrip("0")) if tirar_zeros else (lambda x: x)
+    pos = {chave(n): i for i, n in enumerate(lidos)}
+    faltam = [n for n in ids if chave(n) not in pos]
+    assert not faltam, f"{len(faltam)} pedidos sem vetor em {caminho}, ex.: {faltam[:5]}"
+    return V[[pos[chave(n)] for n in ids]]
+
+
 def amostra2(ta, c):
     r = rotulos_amostra2(QWEN)
-    A, B = np.load(ta), np.load(c)
-    assert len(A) == len(B) == len(r["numero_base"]), (len(A), len(B), len(r["numero_base"]))
-    return r, tac(A, B)
+    ids = r["numero_base"]
+    return r, tac(vetores_alinhados(ta, ids, True), vetores_alinhados(c, ids, True))
 
 
 _CONC = None
@@ -124,14 +168,21 @@ def atualizar_grupo(g, sub):
     return (next(iter(cur)) if len(cur) == 1 else None), (next(iter(subs)) if len(subs) == 1 else None)
 
 
-def amostra_nova(prefixo, pasta, dataset, A1):
-    pasta = Path(pasta)
-    ids = [r["numero_base"] for r in csv.DictReader(open(pasta / f"{prefixo}_ids.csv", encoding="utf-8"))]
+def amostra_nova(prefixo, vetores, dataset, A1):
+    """`vetores`: pasta do notebook da H200 do Gemma (<prefixo>_gemma2_ta.npy, <prefixo>_ids.csv) ou
+    "pasta_TA,pasta_C" com blocos do embeddings_qwen3.ipynb."""
     abrir = gzip.open if str(dataset).endswith(".gz") else open
     csv.field_size_limit(sys.maxsize)
     linhas = list(csv.DictReader(abrir(dataset, "rt", encoding="utf-8")))
-    assert [r["numero_base"] for r in linhas] == ids, f"ordem do dataset {prefixo} diferente da dos vetores"
-    X = tac(np.load(pasta / f"{prefixo}_gemma2_ta.npy"), np.load(pasta / f"{prefixo}_gemma2_claims.npy"))
+    ids_ds = [r["numero_base"] for r in linhas]
+    if "," in vetores:
+        p_ta, p_c = vetores.split(",", 1)
+        X = tac(vetores_alinhados(p_ta, ids_ds), vetores_alinhados(p_c, ids_ds))
+    else:
+        pasta = Path(vetores)
+        ids = [r["numero_base"] for r in csv.DictReader(open(pasta / f"{prefixo}_ids.csv", encoding="utf-8"))]
+        assert ids_ds == ids, f"ordem do dataset {prefixo} diferente da dos vetores"
+        X = tac(np.load(pasta / f"{prefixo}_gemma2_ta.npy"), np.load(pasta / f"{prefixo}_gemma2_claims.npy"))
     YG = np.zeros((len(linhas), len(A1["G"])), bool); YS = np.zeros((len(linhas), len(A1["S"])), bool)
     for i, r in enumerate(linhas):
         for c in r["ipc"].split(";"):
@@ -250,11 +301,15 @@ def main(a):
     modelos, sup = {}, {}
     for nome, ((xg, yg), (xs, ys)) in conjuntos.items():
         Yg = np.vstack(yg); sup[nome] = Yg.sum(0)
-        arq = saida / f"modelo_gemma2_{nome}.npz"
+        arq = saida / f"modelo_{a.nome}_{nome}.npz"
         if arq.exists():
             d = np.load(arq); modelos[nome] = (d["gW"], d["gb"], d["sW"], d["sb"]); print("já treinado:", arq.name); continue
-        Xg = np.vstack(xg); Wg, bg = treinar(Xg, Yg)
-        print(f"[{nome}] grupo: {len(Xg)} pedidos ({time.time() - t0:.0f}s)", flush=True); del Xg
+        parcial = saida / f"modelo_{a.nome}_{nome}_grupo.npz"      # cada nível é salvo ao terminar (retomada)
+        if parcial.exists():
+            d = np.load(parcial); Wg, bg = d["W"], d["b"]; print(f"[{nome}] grupo: já treinado", flush=True)
+        else:
+            Xg = np.vstack(xg); Wg, bg = treinar(Xg, Yg); np.savez(parcial, W=Wg, b=bg)
+            print(f"[{nome}] grupo: {len(Xg)} pedidos ({time.time() - t0:.0f}s)", flush=True); del Xg
         Xs, Ys = np.vstack(xs), np.vstack(ys); Ws, bs = treinar(Xs, Ys)
         print(f"[{nome}] subclasse: {len(Xs)} pedidos ({time.time() - t0:.0f}s)", flush=True); del Xs, Ys
         np.savez_compressed(arq, gW=Wg, gb=bg, sW=Ws, sb=bs)
@@ -265,13 +320,17 @@ def main(a):
         s = np.load(Path(a.producao).expanduser() / "ipc_gemma2_tr_r_subclass.npz")
         assert list(g["classes"]) == A1["G"] and list(s["classes"]) == A1["S"]
         modelos["producao"] = (g["coef"], g["intercept"], s["coef"], s["intercept"]); sup["producao"] = sup["v1v2"]
+    if a.referencia:
+        z = np.load(Path(a.referencia).expanduser(), allow_pickle=True)
+        assert [str(x) for x in z["grupos"]] == A1["G"] and [str(x) for x in z["subclasses"]] == A1["S"]
+        modelos["referencia"] = (z["grupo_W"], z["grupo_b"], z["subclasse_W"], z["subclasse_b"]); sup["referencia"] = sup["v1v2"]
 
     partes = {"A1_validacao": (A1["X"][A1["idx"]["validation"]], A1["YG"][A1["idx"]["validation"]], A1["YS"][A1["idx"]["validation"]]),
               "A1_teste": (A1["X"][A1["idx"]["test"]], A1["YG"][A1["idx"]["test"]], A1["YS"][A1["idx"]["test"]])}
     for A in novas:
         t = (A["parte"] == "test") & A["YG"].any(1)
         partes[f"{A['prefixo']}_teste"] = (A["X"][t], A["YG"][t], A["YS"][t])
-    res, pp = {"receita": f"logística OvR, Adam, {EPOCAS} épocas, λ={LAM}, TAC Gemma 2", "metricas": {}}, {}
+    res, pp = {"receita": f"logística OvR, Adam, {EPOCAS} épocas, λ={LAM}, TAC", "modelo": a.nome, "metricas": {}}, {}
     for nome, (Wg, bg, Ws, bs) in modelos.items():
         res["metricas"][nome] = {}
         for parte, (X, yg, ys) in partes.items():
@@ -285,7 +344,7 @@ def main(a):
                   f"{r['subclasse@1']:7.3f} {r['subclasse@3']:7.3f} {r['recall@5_raros']:12.3f}")
     res["comparacoes"] = {}
     nomes = list(conjuntos)
-    bases = [b for b in ("producao",) if b in modelos] + ([nomes[-2]] if len(nomes) > 2 else [])
+    bases = [b for b in ("producao", "referencia") if b in modelos] + ([nomes[-2]] if len(nomes) > 2 else [])
     print(f"\nDiferença pareada de {ultimo} (p.p., IC 95%):")
     for base in bases:
         for parte in [p for p in partes if p != "A1_validacao"]:
@@ -295,26 +354,34 @@ def main(a):
             res["comparacoes"][f"{ultimo} − {base} ({parte})"] = c
             print(f"  − {base:9s} {parte:9s} " + " | ".join(f"{k} {v[0]*100:+.1f} [{v[1]*100:+.1f}; {v[2]*100:+.1f}]" for k, v in c.items()))
 
-    # exportação da última rodada no formato da API
     rodada = 2 + len(novas)
-    pasta_api = saida / f"ipc_models_rodada{rodada}"; pasta_api.mkdir(exist_ok=True)
     Wg, bg, Ws, bs = modelos[ultimo]
-    extra = {"treino": f"v1 ({len(tr1)} pedidos de 2026) + v2 ({int(r2['treino_grupo'].sum())})" +
-                       "".join(f" + {A['prefixo']} ({int(A['mg'].sum())})" for A in novas), "rodada": rodada}
-    res["exportacao"] = {
-        "main_group": exportar(pasta_api, Wg, bg, A1["G"], "main_group", A1, A1["YG"], A1["total"][A1["idx"]["validation"]], extra),
-        "subclass": exportar(pasta_api, Ws, bs, A1["S"], "subclass", A1, A1["YS"], None, extra)}
-    for k, v in res["exportacao"].items():
-        print(f"[exportado {k}] limiar {v['limiar']:.3f} top_n {v['top_n']} | teste (só o nível) Hit@1 {v['teste_hit@1']:.3f}")
-    json.dump(res, open(saida / f"resultados_rodada{rodada}_gemma2.json", "w"), ensure_ascii=False, indent=2)
-    print(f"\n-> {saida}/resultados_rodada{rodada}_gemma2.json e {pasta_api}/ ({time.time() - t0:.0f}s)")
+    if a.nome == "gemma2":   # formato da API do pi-homol
+        pasta_api = saida / f"ipc_models_rodada{rodada}"; pasta_api.mkdir(exist_ok=True)
+        extra = {"treino": f"v1 ({len(tr1)} pedidos de 2026) + v2 ({int(r2['treino_grupo'].sum())})" +
+                           "".join(f" + {A['prefixo']} ({int(A['mg'].sum())})" for A in novas), "rodada": rodada}
+        res["exportacao"] = {
+            "main_group": exportar(pasta_api, Wg, bg, A1["G"], "main_group", A1, A1["YG"], A1["total"][A1["idx"]["validation"]], extra),
+            "subclass": exportar(pasta_api, Ws, bs, A1["S"], "subclass", A1, A1["YS"], None, extra)}
+        for k, v in res["exportacao"].items():
+            print(f"[exportado {k}] limiar {v['limiar']:.3f} top_n {v['top_n']} | teste (só o nível) Hit@1 {v['teste_hit@1']:.3f}")
+        destino = pasta_api
+    else:                    # formato do repositório (como consulta_gemma/qwen8b/modelos)
+        destino = saida / f"modelo_{a.nome}_media_{ultimo}.npz"
+        np.savez_compressed(destino, grupo_W=Wg, grupo_b=bg, subclasse_W=Ws, subclasse_b=bs,
+                            grupos=np.array(A1["G"]), subclasses=np.array(A1["S"]))
+    json.dump(res, open(saida / f"resultados_rodada{rodada}_{a.nome}.json", "w"), ensure_ascii=False, indent=2)
+    print(f"\n-> {saida}/resultados_rodada{rodada}_{a.nome}.json e {destino} ({time.time() - t0:.0f}s)")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ta1", type=Path, required=True); p.add_argument("--c1", type=Path, required=True)
     p.add_argument("--ta2", type=Path, required=True); p.add_argument("--c2", type=Path, required=True)
-    p.add_argument("--extra", action="append", default=[], help="prefixo:pasta_vetores:dataset (repetível, em ordem)")
+    p.add_argument("--extra", action="append", default=[],
+                   help="prefixo:vetores:dataset, vetores = pasta Gemma ou pasta_TA,pasta_C (repetível, em ordem)")
+    p.add_argument("--nome", default="gemma2", help="rótulo do modelo de embeddings (gemma2 exporta no formato da API)")
     p.add_argument("--producao", type=Path, help="semantic_api/ipc_models do pi-homol, para a comparação")
+    p.add_argument("--referencia", type=Path, help="pesos v1+v2 no formato do repositório (grupo_W…), para a comparação")
     p.add_argument("--saida", type=Path, default=RAIZ / "consulta_gemma/v3/saida")
     main(p.parse_args())
